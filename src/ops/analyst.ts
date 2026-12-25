@@ -6,6 +6,7 @@ import { range } from './prom.ts';
 
 const TZ = str('OPS_TZ', 'Asia/Kolkata');
 const MIN = 60_000;
+const STEPS = (15 * MIN) / 10_000; // baseline samples at the default 10 s step
 
 const offsetMs = (at: Date): number => {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(at).map((x) => [x.type, Number(x.value)]));
@@ -36,7 +37,8 @@ export function parseWindow(question: string, now = new Date()): Window {
   const hi = Math.max(...times);
   return times.length > 1
     ? { from: new Date(lo), to: new Date(Math.min(hi, now.getTime())) }
-    : { from: new Date(lo - MIN), to: new Date(Math.min(lo + 3 * MIN, now.getTime())) };
+    : // A short lead only: a longer one would pull in whatever happened just before.
+      { from: new Date(lo - 15_000), to: new Date(Math.min(lo + 3 * MIN, now.getTime())) };
 }
 
 interface Signal {
@@ -97,6 +99,7 @@ export interface Evidence {
   hypotheses: Hypothesis[];
 }
 
+export const median = (v: number[]) => (v.length ? [...v].sort((a, b) => a - b)[v.length >> 1]! : 0);
 const round = (n: number) => Number(n.toPrecision(3));
 
 export async function investigate(question: string, w: Window = parseWindow(question)): Promise<Evidence> {
@@ -118,9 +121,12 @@ export async function investigate(question: string, w: Window = parseWindow(ques
   for (const { s, series } of metrics)
     for (const { name, points } of series) {
       const base = points.filter(([t]) => t * 1000 <= baseTo.getTime()).map(([, v]) => v);
+      // An error series often does not exist until the first error. For rates, absent means zero.
+      if (s.unit.endsWith('/s')) while (base.length < STEPS) base.push(0);
       const during = points.filter(([t]) => t * 1000 >= w.from.getTime());
       if (!during.length) continue;
-      const baseline = base.length ? base.reduce((a, b) => a + b, 0) / base.length : 0;
+      // Median, not mean: an earlier incident inside the lookback must not pass for normal.
+      const baseline = median(base);
       const [at, peak] = during.reduce((a, b) => ((s.low ? b[1] < a[1] : b[1] > a[1]) ? b : a));
       const odd = s.low ? base.length > 3 && peak < Math.round(baseline) : peak > s.floor && peak > 2.5 * baseline;
       if (odd) findings.push({ signal: s.id, label: s.label, series: name, baseline: round(baseline), peak: round(peak), peak_at: localTime(new Date(at * 1000)), unit: s.unit, ratio: baseline > 0 ? round(peak / baseline) : null });
