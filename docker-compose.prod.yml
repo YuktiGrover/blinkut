@@ -1,0 +1,19 @@
+# Public deployment: TLS in front, only 80/443 open, and no default secrets.
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN} --to edge:80
+    volumes: ["caddy:/data"]
+    depends_on: { edge: { condition: service_healthy } }
+  edge:
+    ports: !override ["127.0.0.1:8080:80"]
+  gateway:
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}
+      # Dev defaults elsewhere must not leak into a public deployment.
+      REQUIRE: ${POSTGRES_PASSWORD:?}${OPS_TOKEN:?}
+volumes: { caddy: {} }

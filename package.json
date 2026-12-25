@@ -17,7 +17,9 @@
     "incident": "node scripts/incident.ts",
     "dlq": "docker compose exec -T ops node scripts/dlq.ts",
     "load": "scripts/load.sh",
-    "load:smoke": "PROFILE=smoke scripts/load.sh"
+    "load:smoke": "PROFILE=smoke scripts/load.sh",
+    "load:sustained": "PROFILE=sustained scripts/load.sh",
+    "load:hammer": "PROFILE=hammer scripts/load.sh"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.25.0",

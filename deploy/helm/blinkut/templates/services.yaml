@@ -1,0 +1,76 @@
+{{- range $name, $s := .Values.services }}
+---
+apiVersion: v1
+kind: Service
+metadata: { name: {{ $name }} }
+spec:
+  # Headless: the services balance across pod addresses themselves (src/shared/upstream.ts).
+  clusterIP: None
+  selector: { app: {{ $name }} }
+  ports: [{ port: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: {{ $name }} }
+spec:
+  {{- if not $s.maxReplicas }}
+  replicas: {{ $s.replicas }}
+  {{- end }}
+  selector: { matchLabels: { app: {{ $name }} } }
+  template:
+    metadata:
+      labels: { app: {{ $name }} }
+      annotations: { checksum/config: {{ include (print $.Template.BasePath "/config.yaml") $ | sha256sum }} }
+    spec:
+      terminationGracePeriodSeconds: 20
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: {{ $name }}
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          ports: [{ containerPort: 8080 }]
+          envFrom: [{ configMapRef: { name: blinkut } }, { secretRef: { name: blinkut } }]
+          env:
+            - { name: SERVICE, value: {{ $name }} }
+            {{- if $s.database }}
+            - { name: DB_POOL, value: {{ $s.pool | quote }} }
+            - { name: DATABASE_URL, value: "postgres://blinkut:$(POSTGRES_PASSWORD)@postgres.{{ $.Release.Namespace }}.svc.cluster.local:5432/{{ $name }}" }
+            {{- end }}
+          startupProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 2, failureThreshold: 60 }
+          readinessProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 6 }
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          resources: { requests: { cpu: {{ $s.cpu }}, memory: {{ $s.memory }} }, limits: { memory: {{ $s.memory | replace "Mi" "" | int | mul 2 }}Mi } }
+{{- if $s.maxReplicas }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: {{ $name }} }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ $name }} }
+  minReplicas: {{ $s.replicas }}
+  maxReplicas: {{ $s.maxReplicas }}
+  metrics: [{ type: Resource, resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } } }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: {{ $name }} }
+spec: { maxUnavailable: 1, selector: { matchLabels: { app: {{ $name }} } } }
+{{- end }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: blinkut
+  annotations: { nginx.ingress.kubernetes.io/proxy-read-timeout: "90" }
+spec:
+  ingressClassName: {{ .Values.ingressClassName }}
+  rules:
+    - host: {{ .Values.host }}
+      http:
+        paths:
+          # Only these prefixes are public; /internal and /metrics are not routed.
+          {{- range $path, $svc := dict "/api/stores" "catalog" "/api/restock-suggestions" "catalog" "/api" "gateway" "/openapi.yaml" "gateway" "/ops" "ops" }}
+          - { path: {{ $path }}, pathType: Prefix, backend: { service: { name: {{ $svc }}, port: { number: 8080 } } } }
+          {{- end }}

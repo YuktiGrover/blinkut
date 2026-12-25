@@ -1,0 +1,23 @@
+image: { repository: ghcr.io/OWNER/blinkut, tag: latest, pullPolicy: IfNotPresent }
+host: blinkut.example.com
+ingressClassName: nginx
+evalHooks: true
+chaosEnabled: false
+
+# Required. Pass with --set or a values file kept out of git.
+secrets: { postgresPassword: "", jwtSecret: "", internalToken: "", opsToken: "", webhookSecret: "", anthropicApiKey: "" }
+
+services:
+  gateway: { replicas: 3, maxReplicas: 12, cpu: 500m, memory: 256Mi }
+  catalog: { replicas: 2, maxReplicas: 8, cpu: 250m, memory: 256Mi, database: true, pool: 10 }
+  # Keep replicas x pool under Postgres max_connections. Each service has two pools (normal and relaxed).
+  inventory: { replicas: 2, maxReplicas: 4, cpu: 500m, memory: 384Mi, database: true, pool: 20 }
+  checkout: { replicas: 2, maxReplicas: 4, cpu: 500m, memory: 384Mi, database: true, pool: 20 }
+  provider: { replicas: 1, cpu: 250m, memory: 256Mi }
+  notifier: { replicas: 1, cpu: 100m, memory: 192Mi, database: true, pool: 5 }
+  ops: { replicas: 1, cpu: 250m, memory: 256Mi, database: true, pool: 10 }
+
+# Single-node stores for a demo cluster. In production point these at managed services.
+postgres: { storage: 20Gi, cpu: "2", memory: 2Gi }
+redis: { storage: 5Gi }
+redpanda: { storage: 20Gi }

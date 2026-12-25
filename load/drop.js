@@ -1,5 +1,5 @@
 /**
- * The 8 PM drop. PROFILE=full (default) or smoke.
+ * The 8 PM drop. PROFILE=full (default), sustained, hammer or smoke.
  *   browse: catalog reads   flash: reserve -> checkout -> poll until final
  * Errors are 5xx and dropped connections. 409 (sold out) and 429 (please wait) are correct answers.
  */
@@ -11,18 +11,27 @@ import { SharedArray } from 'k6/data';
 import { uuidv4 } from './uuid.js';
 
 const BASE = __ENV.BASE_URL || 'http://edge';
-const SMOKE = __ENV.PROFILE === 'smoke';
-const n = (k, full, smoke) => Number(__ENV[k] || (SMOKE ? smoke : full));
-const RESERVE_RPS = n('RESERVE_RPS', 3000, 200);
-const BROWSE_RPS = n('BROWSE_RPS', 1500, 100);
-const HOLD = n('HOLD_SECONDS', 60, 15);
-const STORES = n('STORES', 5, 2);
-const PRODUCTS = n('PRODUCTS', 20, 3);
-const UNITS = n('UNITS', 50000, 600); // across all stores and products
+// smoke: quick check. sustained: everything sells at a steady rate. hammer: one product, demand far above
+// supply. full: the whole 50,000 unit drop at once. Any single setting can be overridden from the environment.
+const PROFILES = {
+  smoke: { RESERVE_RPS: 200, BROWSE_RPS: 100, HOLD_SECONDS: 15, STORES: 2, PRODUCTS: 3, UNITS: 600, HOT_SHARE: 0.4, POLL_SHARE: 1 },
+  sustained: { RESERVE_RPS: 500, BROWSE_RPS: 500, HOLD_SECONDS: 45, STORES: 5, PRODUCTS: 20, UNITS: 10000, HOT_SHARE: 0.4, POLL_SHARE: 0.1 },
+  hammer: { RESERVE_RPS: 3000, BROWSE_RPS: 1500, HOLD_SECONDS: 45, STORES: 1, PRODUCTS: 1, UNITS: 2000, HOT_SHARE: 1, POLL_SHARE: 0.1 },
+  full: { RESERVE_RPS: 3000, BROWSE_RPS: 1500, HOLD_SECONDS: 60, STORES: 5, PRODUCTS: 20, UNITS: 50000, HOT_SHARE: 0.4, POLL_SHARE: 0.1 },
+};
+const PROFILE = __ENV.PROFILE || 'full';
+const SMOKE = PROFILE === 'smoke';
+const n = (k) => Number(__ENV[k] || PROFILES[PROFILE][k]);
+const RESERVE_RPS = n('RESERVE_RPS');
+const BROWSE_RPS = n('BROWSE_RPS');
+const HOLD = n('HOLD_SECONDS');
+const STORES = n('STORES');
+const PRODUCTS = n('PRODUCTS');
+const UNITS = n('UNITS'); // across all stores and products
 // One copy for all VUs. scripts/load.sh fetches these before k6 starts.
 const tokens = new SharedArray('tokens', () => JSON.parse(open('./results/users.json')).users.map((u) => u.token));
-const POLL_SHARE = Number(__ENV.POLL_SHARE || (SMOKE ? 1 : 0.1)); // of orders followed to the end; teardown checks all of them
-const HOT_SHARE = Number(__ENV.HOT_SHARE || 0.4); // of reserves aimed at one product in one store
+const POLL_SHARE = n('POLL_SHARE'); // of orders followed to the end; teardown checks all of them
+const HOT_SHARE = n('HOT_SHARE'); // of reserves aimed at one product in one store
 
 const errors = new Rate('errors');
 const oversold = new Gauge('oversold_units');
@@ -167,7 +176,7 @@ export function handleSummary(data) {
   const ms = (k) => `${v(k, 'med').toFixed(1)} | ${v(k, 'p(95)').toFixed(1)} | ${v(k, 'p(99)').toFixed(1)}`;
   const failed = Object.entries(m).flatMap(([k, x]) => Object.entries(x.thresholds || {}).filter(([, t]) => !t.ok).map(([t]) => `${k} ${t}`));
   const active = 10 + HOLD;
-  const md = `# Load test: ${SMOKE ? 'smoke' : 'full'} profile
+  const md = `# Load test: ${PROFILE} profile
 
 Target: ${RESERVE_RPS} reserves/s and ${BROWSE_RPS} catalog reads/s, ${HOT_SHARE * 100}% of reserves on one product in one store, ${UNITS} units, ${tokens.length} users, 10 s ramp and ${HOLD} s hold.
 
@@ -193,6 +202,5 @@ Target: ${RESERVE_RPS} reserves/s and ${BROWSE_RPS} catalog reads/s, ${HOT_SHARE
 
 Thresholds: ${failed.length ? `FAILED: ${failed.join(', ')}` : 'all passed'}
 `;
-  const name = SMOKE ? 'smoke' : 'full';
-  return { stdout: `\n${md}\n`, [`/load/results/${name}.md`]: md, [`/load/results/${name}.json`]: JSON.stringify(data, null, 1) };
+  return { stdout: `\n${md}\n`, [`/load/results/${PROFILE}.md`]: md, [`/load/results/${PROFILE}.json`]: JSON.stringify(data, null, 1) };
 }

@@ -1,0 +1,46 @@
+{{- $fq := printf "%s.svc.cluster.local" .Release.Namespace }}
+{{- range $k := list "postgresPassword" "jwtSecret" "internalToken" "opsToken" "webhookSecret" }}
+{{- if not (index $.Values.secrets $k) }}{{ fail (printf "secrets.%s is required" $k) }}{{ end }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata: { name: blinkut }
+stringData:
+  POSTGRES_PASSWORD: {{ .Values.secrets.postgresPassword | quote }}
+  JWT_SECRET: {{ .Values.secrets.jwtSecret | quote }}
+  INTERNAL_TOKEN: {{ .Values.secrets.internalToken | quote }}
+  OPS_TOKEN: {{ .Values.secrets.opsToken | quote }}
+  WEBHOOK_SECRET: {{ .Values.secrets.webhookSecret | quote }}
+  ANTHROPIC_API_KEY: {{ .Values.secrets.anthropicApiKey | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: blinkut }
+data:
+  PORT: "8080"
+  KAFKA_BROKERS: redpanda.{{ $fq }}:9092
+  REDIS_URL: redis://redis.{{ $fq }}:6379
+  {{- range $s := list "ops" "catalog" "inventory" "checkout" "provider" }}
+  {{ upper $s }}_URL: http://{{ $s }}.{{ $fq }}:8080
+  {{- end }}
+  PROMETHEUS_URL: http://prometheus.{{ $fq }}:9090
+  WEBHOOK_URL: http://gateway.{{ $fq }}:8080/api/payments/webhook
+  EVAL_HOOKS: {{ .Values.evalHooks | quote }}
+  CHAOS_ENABLED: {{ .Values.chaosEnabled | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: blinkut-files }
+data:
+  init.sql: |
+    CREATE DATABASE inventory;
+    CREATE DATABASE checkout;
+    CREATE DATABASE catalog;
+    CREATE DATABASE notifier;
+    CREATE DATABASE ops;
+  prometheus.yml: |
+    global: { scrape_interval: 5s, scrape_timeout: 4s }
+    scrape_configs:
+    {{- range $name, $_ := .Values.services }}
+      - { job_name: {{ $name }}, dns_sd_configs: [{ names: ["{{ $name }}.{{ $fq }}"], type: A, port: 8080, refresh_interval: 5s }] }
+    {{- end }}

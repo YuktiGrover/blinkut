@@ -7,19 +7,19 @@ Target: 200 reserves/s and 100 catalog reads/s, 40% of reserves on one product i
 | **Units oversold** | **0** |
 | Ledger mismatches | 0 |
 | Orders left unresolved | 0 |
-| HTTP requests | 7536 |
-| Requests per second (over ramp and hold) | 301 |
+| HTTP requests | 7539 |
+| Requests per second (over ramp and hold) | 302 |
 | Error rate (5xx and connection failures) | 0.000% |
-| Iterations k6 could not start | 30 |
-| Reserved / sold out / asked to wait | 609 / 3365 / 0 |
-| Orders confirmed / cancelled (declines) | 600 / 9 |
+| Iterations k6 could not start | 39 |
+| Reserved / sold out / asked to wait | 606 / 3359 / 0 |
+| Orders confirmed / cancelled or refunded (order ledger) | 600 / 6 |
 | Units sold (inventory ledger) | 600 |
 
 | Latency (ms) | p50 | p95 | p99 |
 |---|---|---|---|
-| Reserve | 0.6 | 3.4 | 4.9 |
-| Catalog read | 0.4 | 1.0 | 1.4 |
-| Checkout | 2.5 | 4.7 | 9.8 |
-| Checkout to CONFIRMED, seen by polling every second | 1007.0 | 2015.0 | 4007.0 |
+| Reserve | 0.6 | 4.4 | 15.4 |
+| Catalog read | 0.4 | 1.5 | 14.9 |
+| Checkout | 3.5 | 9.0 | 16.4 |
+| Checkout to CONFIRMED, seen by polling every second | 1063.0 | 3007.0 | 4015.0 |
 
 Thresholds: all passed

@@ -1,0 +1,50 @@
+{{- define "blinkut.store" }}
+---
+apiVersion: v1
+kind: Service
+metadata: { name: {{ .name }} }
+spec: { clusterIP: None, selector: { app: {{ .name }} }, ports: [{ port: {{ .port }} }] }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: {{ .name }} }
+spec:
+  serviceName: {{ .name }}
+  replicas: 1
+  selector: { matchLabels: { app: {{ .name }} } }
+  template:
+    metadata: { labels: { app: {{ .name }} } }
+    spec:
+      securityContext: { fsGroup: {{ .gid }} }
+      containers:
+        - name: {{ .name }}
+          image: {{ .image }}
+          args: {{ .args | toJson }}
+          ports: [{ containerPort: {{ .port }} }]
+          {{- with .env }}
+          env: {{ . | toJson }}
+          {{- end }}
+          readinessProbe: { tcpSocket: { port: {{ .port }} }, periodSeconds: 5 }
+          resources: { requests: { cpu: {{ .cpu | default "250m" }}, memory: {{ .memory | default "512Mi" }} } }
+          volumeMounts:
+            - { name: data, mountPath: {{ .path }}, subPath: data }
+            {{- with .file }}
+            - { name: files, mountPath: {{ .to }}, subPath: {{ .from }} }
+            {{- end }}
+      volumes: [{ name: files, configMap: { name: blinkut-files } }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: {{ .storage }} } } }
+{{- end }}
+{{- $pw := dict "name" "POSTGRES_PASSWORD" "valueFrom" (dict "secretKeyRef" (dict "name" "blinkut" "key" "POSTGRES_PASSWORD")) }}
+{{- include "blinkut.store" (dict "name" "postgres" "image" "postgres:16-alpine" "port" 5432 "gid" 70 "path" "/var/lib/postgresql/data" "storage" .Values.postgres.storage "cpu" .Values.postgres.cpu "memory" .Values.postgres.memory
+  "args" (list "postgres" "-c" "max_connections=500" "-c" "shared_buffers=512MB" "-c" "max_wal_size=4GB")
+  "env" (list (dict "name" "POSTGRES_USER" "value" "blinkut") (dict "name" "POSTGRES_DB" "value" "postgres") $pw)
+  "file" (dict "from" "init.sql" "to" "/docker-entrypoint-initdb.d/init.sql")) }}
+{{- include "blinkut.store" (dict "name" "redis" "image" "redis:7-alpine" "port" 6379 "gid" 1000 "path" "/data" "storage" .Values.redis.storage
+  "args" (list "redis-server" "--maxmemory" "512mb" "--maxmemory-policy" "volatile-ttl" "--appendonly" "yes")) }}
+{{- include "blinkut.store" (dict "name" "redpanda" "image" "redpandadata/redpanda:v24.3.6" "port" 9092 "gid" 101 "path" "/var/lib/redpanda/data" "storage" .Values.redpanda.storage "memory" "1500Mi" "cpu" "1"
+  "args" (list "redpanda" "start" "--smp" "1" "--memory" "1G" "--reserve-memory" "0M" "--overprovisioned" "--kafka-addr" "PLAINTEXT://0.0.0.0:9092" "--advertise-kafka-addr" (printf "PLAINTEXT://redpanda.%s.svc.cluster.local:9092" .Release.Namespace) "--set" "redpanda.auto_create_topics_enabled=false")) }}
+{{- include "blinkut.store" (dict "name" "prometheus" "image" "prom/prometheus:v3.1.0" "port" 9090 "gid" 65534 "path" "/prometheus" "storage" "10Gi"
+  "args" (list "--config.file=/etc/prometheus/prometheus.yml" "--storage.tsdb.path=/prometheus")
+  "file" (dict "from" "prometheus.yml" "to" "/etc/prometheus/prometheus.yml")) }}
