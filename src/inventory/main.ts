@@ -1,6 +1,6 @@
 import { Chaos } from '../shared/chaos.ts';
 import { correlationId, sleep } from '../shared/context.ts';
-import { isTransient, migrate, pool, tx } from '../shared/db.ts';
+import { isTransient, migrate, pool } from '../shared/db.ts';
 import { bool, int } from '../shared/env.ts';
 import { AppError, overloaded } from '../shared/errors.ts';
 import { TOPICS } from '../shared/events.ts';
@@ -10,10 +10,10 @@ import { log } from '../shared/log.ts';
 import { counter, gauge, histogram } from '../shared/metrics.ts';
 import { OUTBOX_DDL, startRelay } from '../shared/outbox.ts';
 import { createRedis } from '../shared/redis.ts';
-import { KeyedBatcher, QueueFull } from './batcher.ts';
+import { KeyedBatcher, QueueFull } from '../shared/batcher.ts';
 import { DDL } from './schema.ts';
 import { seed } from './seed.ts';
-import { applyBatch, audit, hold, resetStock, stockKey, type Op, type Result } from './stock.ts';
+import { applyBatch, audit, holdBatch, resetStock, stockKey, type HoldOp, type Op, type Reservation, type Result } from './stock.ts';
 
 const RESERVE_TTL = int('RESERVATION_TTL_SECONDS', 120);
 const HOLD_TTL = int('HOLD_TTL_SECONDS', 180);
@@ -111,13 +111,14 @@ app.post<{ Body: { store_id: string; product_id: string; qty: number; fallback?:
   },
 );
 
-app.post<{ Params: { id: string }; Body: { qty?: number } }>('/internal/reservations/:id/hold', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => {
+const holds = new KeyedBatcher<HoldOp, Reservation>((_key, ops) => holdBatch(ops, HOLD_TTL), { maxBatch: 200 });
+app.post<{ Params: { id: string } }>('/internal/reservations/:id/hold', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async (req) => {
   await chaos.apply();
-  const c = await pool.connect();
   try {
-    return await hold(c, req.params.id, internalUser(req), HOLD_TTL);
-  } finally {
-    c.release();
+    return await holds.submit('hold', { id: req.params.id.toLowerCase(), userId: internalUser(req) });
+  } catch (err) {
+    if (err instanceof QueueFull) throw overloaded('OVERLOADED', 'too many checkouts right now');
+    throw err;
   }
 });
 

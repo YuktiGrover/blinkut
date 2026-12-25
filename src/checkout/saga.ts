@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
+import { KeyedBatcher, QueueFull } from '../shared/batcher.ts';
 import { sleep, uuidv7, withCorrelation } from '../shared/context.ts';
-import { pool, tx, type Db } from '../shared/db.ts';
+import { pool, relaxedPool, tx, type Db } from '../shared/db.ts';
 import { int } from '../shared/env.ts';
-import { AppError } from '../shared/errors.ts';
+import { AppError, overloaded } from '../shared/errors.ts';
 import { TOPICS, type EventEnvelope } from '../shared/events.ts';
 import { log } from '../shared/log.ts';
 import { counter, histogram } from '../shared/metrics.ts';
@@ -46,75 +47,140 @@ const orderEvent = (type: string, o: Order) => ({
   data: { order_id: o.id, reservation_id: o.reservation_id, user_id: o.user_id, store_id: o.store_id, product_id: o.product_id, qty: o.qty, amount_paise: o.amount_paise, attempt: o.attempt, reason: o.reason },
 });
 
+interface Move {
+  id: string;
+  from: Status;
+  to: Status;
+  reason?: string;
+  paymentId?: string;
+  nextInSeconds?: number;
+}
 /**
- * The only way an order changes state: a compare-and-set on the current status, with its event in
- * the same transaction. A lost race returns null and has no side effects.
+ * The only way orders change state: a compare-and-set on the current status, with the event in the
+ * same transaction. A move that lost its race is missing from the result and has no side effects.
+ * An order may appear once per call.
  */
-async function transition(c: Db, id: string, from: Status[], to: Status, o: { reason?: string; paymentId?: string; nextInSeconds?: number } = {}): Promise<Order | null> {
+async function transition(c: Db, moves: Move[]): Promise<Map<string, Order>> {
+  if (!moves.length) return new Map();
   const { rows } = await c.query(
-    `UPDATE orders SET status = $3, reason = coalesce($4, reason), payment_id = coalesce($5, payment_id), updated_at = now(),
-       next_action_at = CASE WHEN $6::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $6::float8) END
-     WHERE id = $1 AND status = ANY($2) RETURNING *`,
-    [id, from, to, o.reason ?? null, o.paymentId ?? null, o.nextInSeconds ?? null],
+    `UPDATE orders o SET status = m.dst, reason = coalesce(m.reason, o.reason), payment_id = coalesce(m.pid, o.payment_id), updated_at = now(),
+       next_action_at = now() + make_interval(secs => m.next)
+     FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::float8[]) AS m(id, src, dst, reason, pid, next)
+     WHERE o.id = m.id AND o.status = m.src RETURNING o.*`,
+    [moves.map((m) => m.id), moves.map((m) => m.from), moves.map((m) => m.to), moves.map((m) => m.reason ?? null), moves.map((m) => m.paymentId ?? null), moves.map((m) => m.nextInSeconds ?? null)],
   );
-  const order = rows[0] as Order | undefined;
-  if (!order) return null;
-  const type = EVENT_FOR[to];
-  if (type) await enqueue(c, [orderEvent(type, order)]);
-  transitions.inc({ status: to, reason: o.reason ?? '' });
-  if (to === 'CONFIRMED') timeToConfirm.observe((Date.now() - order.created_at.getTime()) / 1000);
-  log[to === 'CANCELLED' || to === 'REFUND_PENDING' ? 'warn' : 'info']('order state changed', { order_id: id, status: to, reason: o.reason, code: to === 'CANCELLED' || to === 'REFUND_PENDING' ? `ORDER_${(o.reason ?? to).toUpperCase()}` : undefined, correlation_id: order.correlation_id });
-  return order;
+  const orders = rows as Order[];
+  await enqueue(c, orders.flatMap((o) => (EVENT_FOR[o.status] ? [orderEvent(EVENT_FOR[o.status]!, o)] : [])));
+  for (const o of orders) {
+    const bad = o.status === 'CANCELLED' || o.status === 'REFUND_PENDING';
+    transitions.inc({ status: o.status, reason: bad ? (o.reason ?? '') : '' });
+    if (o.status === 'CONFIRMED') timeToConfirm.observe((Date.now() - o.created_at.getTime()) / 1000);
+    log[bad ? 'warn' : 'info']('order state changed', { order_id: o.id, status: o.status, reason: o.reason ?? undefined, code: bad ? `ORDER_${(o.reason ?? o.status).toUpperCase()}` : undefined, correlation_id: o.correlation_id });
+  }
+  return new Map(orders.map((o) => [o.id, o]));
 }
 
-const paidStep = { nextInSeconds: 30 }; // re-sends OrderPaid if inventory has not answered by then
+const CONFIRM_RETRY_S = 30; // OrderPaid is sent again if inventory has not answered by then
 
 export const view = (o: Order) => ({
   id: o.id, status: o.status, reason: o.reason, reservation_id: o.reservation_id, store_id: o.store_id, product_id: o.product_id,
   qty: o.qty, amount_paise: o.amount_paise, payment_attempt: o.attempt, created_at: o.created_at, updated_at: o.updated_at,
 });
 
-export async function checkout(inventory: Upstream, userId: string, key: string, body: { reservation_id: string; payment_method?: string }, correlationId: string): Promise<{ order: Order; replayed: boolean }> {
-  const method = body.payment_method ?? 'pm_default';
-  const hash = createHash('sha256').update(`${body.reservation_id}\n${method}`).digest('hex');
+interface NewOrder {
+  userId: string;
+  key: string;
+  hash: string;
+  method: string;
+  correlationId: string;
+  r: { id: string; store_id: string; product_id: string; qty: number; price_paise: number };
+}
+type Created = { order: Order; replayed: boolean };
+const keyReused = () => new AppError(422, 'IDEMPOTENCY_KEY_REUSED', 'this Idempotency-Key was used with a different request');
 
-  const prior = (await pool.query('SELECT k.request_hash, o.* FROM idempotency_keys k JOIN orders o ON o.id = k.order_id WHERE k.user_id = $1 AND k.key = $2', [userId, key])).rows[0];
-  if (prior) {
-    if (prior.request_hash !== hash) throw new AppError(422, 'IDEMPOTENCY_KEY_REUSED', 'this Idempotency-Key was used with a different request');
-    return { order: prior, replayed: true };
-  }
-  const existing = (await pool.query('SELECT * FROM orders WHERE reservation_id = $1 AND user_id = $2', [body.reservation_id, userId])).rows[0];
-  if (existing) return { order: existing, replayed: true };
+/**
+ * Creates a batch of orders in one transaction. The key is claimed first and only its winner may create
+ * an order, so a request answered with 422 never leaves an order behind. Rows are inserted in sorted
+ * order so that concurrent batches wait for each other instead of deadlocking.
+ */
+async function createOrders(ops: NewOrder[]): Promise<(Created | Error)[]> {
+  return tx(async (c) => {
+    const items = ops.map((o) => ({ ...o, id: uuidv7() }));
+    const tag = (o: { userId: string; key: string }) => `${o.userId}\n${o.key}`;
+    const byKey = [...items].sort((a, b) => (tag(a) < tag(b) ? -1 : 1));
+    const claimed = await c.query(
+      `INSERT INTO idempotency_keys (user_id, key, request_hash, order_id) SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::uuid[]) ON CONFLICT DO NOTHING RETURNING order_id`,
+      [byKey.map((o) => o.userId), byKey.map((o) => o.key), byKey.map((o) => o.hash), byKey.map((o) => o.id)],
+    );
+    const winners = new Set(claimed.rows.map((r) => r.order_id as string));
+
+    const mine = items.filter((o) => winners.has(o.id)).sort((a, b) => (a.r.id < b.r.id ? -1 : 1));
+    const inserted = await c.query(
+      `INSERT INTO orders (id, user_id, reservation_id, store_id, product_id, qty, amount_paise, payment_method, correlation_id, status, deadline_at, next_action_at)
+       SELECT *, 'PENDING_PAYMENT', now() + make_interval(secs => $10), now()
+       FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::text[], $5::text[], $6::int[], $7::bigint[], $8::text[], $9::text[]) ON CONFLICT (reservation_id) DO NOTHING RETURNING *`,
+      [mine.map((o) => o.id), mine.map((o) => o.userId), mine.map((o) => o.r.id), mine.map((o) => o.r.store_id), mine.map((o) => o.r.product_id), mine.map((o) => o.r.qty), mine.map((o) => o.r.qty * o.r.price_paise), mine.map((o) => o.method), mine.map((o) => o.correlationId), PAYMENT_TIMEOUT_S],
+    );
+    const fresh = inserted.rows as Order[];
+    await enqueue(c, fresh.map((o) => orderEvent('OrderCreated', o)));
+
+    const byReservation = new Map(fresh.map((o) => [o.reservation_id, o]));
+    const isFresh = new Set(fresh.map((o) => o.id));
+    if (isFresh.size < items.length) {
+      const { rows } = await c.query('SELECT * FROM orders WHERE reservation_id = ANY($1::uuid[])', [items.map((o) => o.r.id)]);
+      for (const o of rows) byReservation.set(o.reservation_id, o);
+      // A new key for a reservation that already has an order points at that order.
+      const adopt = mine.filter((o) => !isFresh.has(o.id));
+      if (adopt.length)
+        await c.query('UPDATE idempotency_keys k SET order_id = u.new FROM unnest($1::text[], $2::text[], $3::uuid[]) AS u(uid, key, new) WHERE k.user_id = u.uid AND k.key = u.key',
+          [adopt.map((o) => o.userId), adopt.map((o) => o.key), adopt.map((o) => byReservation.get(o.r.id)!.id)]);
+    }
+    const lost = items.filter((o) => !winners.has(o.id));
+    const hashes = new Map<string, string>();
+    if (lost.length) {
+      const { rows } = await c.query('SELECT k.user_id, k.key, k.request_hash FROM idempotency_keys k JOIN unnest($1::text[], $2::text[]) AS u(uid, key) ON k.user_id = u.uid AND k.key = u.key', [lost.map((o) => o.userId), lost.map((o) => o.key)]);
+      for (const r of rows) hashes.set(`${r.user_id}\n${r.key}`, r.request_hash);
+    }
+    for (const o of fresh) {
+      transitions.inc({ status: 'PENDING_PAYMENT', reason: '' });
+      log.info('order created', { order_id: o.id, reservation_id: o.reservation_id, correlation_id: o.correlation_id });
+    }
+    return items.map((o) => {
+      if (!winners.has(o.id) && hashes.get(tag(o)) !== o.hash) return keyReused();
+      return { order: byReservation.get(o.r.id)!, replayed: !isFresh.has(o.id) };
+    });
+  });
+}
+const creations = new KeyedBatcher<NewOrder, Created>((_k, ops) => createOrders(ops), { maxBatch: 200, maxQueue: 5000 });
+
+export async function checkout(inventory: Upstream, userId: string, key: string, body: { reservation_id: string; payment_method?: string }, correlationId: string): Promise<Created> {
+  const method = body.payment_method ?? 'pm_default';
+  const reservationId = body.reservation_id.toLowerCase();
+  const hash = createHash('sha256').update(`${reservationId}\n${method}`).digest('hex');
+
+  // Repeats are answered here, before touching inventory: by key first, then by reservation.
+  const { rows } = await pool.query(
+    `SELECT k.request_hash, o.* FROM idempotency_keys k JOIN orders o ON o.id = k.order_id WHERE k.user_id = $1 AND k.key = $2
+     UNION ALL SELECT NULL, o.* FROM orders o WHERE o.reservation_id = $3 AND o.user_id = $1`,
+    [userId, key, reservationId],
+  );
+  const byKey = rows.find((r) => r.request_hash);
+  if (byKey && byKey.request_hash !== hash) throw keyReused();
+  if (rows[0]) return { order: byKey ?? rows[0], replayed: true };
 
   // Step 1: pin the reservation. If we crash after this, its TTL frees the stock: nothing to clean up.
-  const res = await inventory.request('POST', `/internal/reservations/${body.reservation_id}/hold`, { headers: { 'x-user-id': userId }, body: {} });
+  const res = await inventory.request('POST', `/internal/reservations/${reservationId}/hold`, { headers: { 'x-user-id': userId }, body: {} });
   if (res.status !== 200) {
     const e = res.json().error;
-    throw new AppError(res.status >= 500 ? 503 : res.status, e?.code ?? 'INVENTORY_ERROR', e?.message ?? 'inventory error', { retryAfter: res.status >= 500 ? 2 : undefined });
+    throw new AppError(res.status >= 500 ? 503 : res.status, e?.code ?? 'INVENTORY_ERROR', e?.message ?? 'inventory error', { retryAfter: res.status >= 500 || res.status === 429 ? 2 : undefined });
   }
-  const r = res.json();
-
-  // Step 2: order, key and OrderCreated commit together. The UNIQUE constraints settle concurrent retries.
-  return tx(async (c) => {
-    const { rows } = await c.query(
-      `INSERT INTO orders (id, user_id, reservation_id, store_id, product_id, qty, amount_paise, payment_method, status, deadline_at, next_action_at, correlation_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING_PAYMENT', now() + make_interval(secs => $9), now(), $10)
-       ON CONFLICT (reservation_id) DO NOTHING RETURNING *`,
-      [uuidv7(), userId, r.id, r.store_id, r.product_id, r.qty, r.qty * r.price_paise, method, PAYMENT_TIMEOUT_S, correlationId],
-    );
-    const order: Order = rows[0] ?? (await c.query('SELECT * FROM orders WHERE reservation_id = $1', [r.id])).rows[0];
-    const k = await c.query('INSERT INTO idempotency_keys VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING', [userId, key, hash, order.id]);
-    if (!k.rowCount) {
-      const won = (await c.query('SELECT order_id FROM idempotency_keys WHERE user_id = $1 AND key = $2', [userId, key])).rows[0];
-      if (won.order_id !== order.id) throw new AppError(422, 'IDEMPOTENCY_KEY_REUSED', 'this Idempotency-Key was used with a different request');
-    }
-    if (rows[0]) {
-      await enqueue(c, [orderEvent('OrderCreated', order)]);
-      transitions.inc({ status: 'PENDING_PAYMENT', reason: '' });
-      log.info('order created', { order_id: order.id, reservation_id: r.id });
-    }
-    return { order, replayed: !rows[0] };
-  });
+  // Step 2: order, key and OrderCreated commit together. The saga worker takes it from there.
+  try {
+    return await creations.submit('create', { userId, key, hash, method, correlationId, r: res.json() });
+  } catch (err) {
+    if (err instanceof QueueFull) throw overloaded('OVERLOADED', 'too many checkouts right now');
+    throw err;
+  }
 }
 
 export interface PaymentNotice {
@@ -126,72 +192,97 @@ export interface PaymentNotice {
   retriable?: boolean;
 }
 
+type Applied = 'applied' | 'duplicate' | 'ignored' | 'unknown_order';
+
 async function requestRefund(c: Db, orderId: string, paymentId: string): Promise<void> {
   await c.query('INSERT INTO refunds (payment_id, order_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [paymentId, orderId]);
 }
 
-/** Applies a payment result exactly once, from a webhook or from reconciliation. */
-export async function applyPayment(n: PaymentNotice): Promise<'applied' | 'duplicate' | 'ignored' | 'unknown_order'> {
+/** Splits work so that each order appears at most once per round, keeping arrival order. */
+function rounds<T>(items: T[], id: (t: T) => string): T[][] {
+  const out: T[][] = [];
+  const seen = new Map<string, number>();
+  for (const t of items) {
+    const n = seen.get(id(t)) ?? 0;
+    seen.set(id(t), n + 1);
+    (out[n] ??= []).push(t);
+  }
+  return out;
+}
+
+/** Applies payment results exactly once, whether they come from webhooks or from reconciliation. */
+async function applyPayments(ns: PaymentNotice[]): Promise<Applied[]> {
   return tx(async (c) => {
-    // Row lock first: webhook, reconciler and inventory answers for one order run one at a time.
-    const o = (await c.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [n.orderId])).rows[0] as Order | undefined;
-    if (!o) return 'unknown_order';
+    const results = new Map<PaymentNotice, Applied>();
+    // Row locks first, in id order: webhook, reconciler and inventory answers for one order run one at a time.
+    const { rows } = await c.query('SELECT * FROM orders WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [[...new Set(ns.map((n) => n.orderId))]]);
+    const orders = new Map<string, Order>(rows.map((o) => [o.id, o]));
+
     // One payment reaching one outcome is one fact, whether a webhook, its duplicate, or the reconciler
     // reports it. Keying on the event id alone would let a late failure of attempt 1 hit attempt 2.
-    const fact = n.paymentId ? `${n.orderId}:${n.paymentId}:${n.outcome}` : n.eventId;
-    const first = await c.query('INSERT INTO webhook_events (event_id, order_id, type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [fact, n.orderId, n.outcome]);
-    if (!first.rowCount) return 'duplicate';
-    const pid = n.paymentId ?? o.payment_id ?? undefined;
+    const fact = (n: PaymentNotice) => (n.paymentId ? `${n.orderId}:${n.paymentId}:${n.outcome}` : n.eventId);
+    const known = ns.filter((n) => orders.has(n.orderId));
+    const { rows: added } = await c.query(
+      'INSERT INTO webhook_events (event_id, order_id, type) SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[]) ORDER BY 1 ON CONFLICT DO NOTHING RETURNING event_id',
+      [known.map(fact), known.map((n) => n.orderId), known.map((n) => n.outcome)],
+    );
+    const unseen = new Set(added.map((r) => r.event_id as string));
+    const todo = known.filter((n) => unseen.delete(fact(n)));
+    for (const n of ns) results.set(n, orders.has(n.orderId) ? 'duplicate' : 'unknown_order');
 
-    if (n.outcome === 'succeeded') {
-      if (o.status === 'PENDING_PAYMENT') {
-        payments.inc({ outcome: 'succeeded' });
-        await transition(c, o.id, ['PENDING_PAYMENT'], 'PAID', { paymentId: pid, ...paidStep });
-        return 'applied';
+    for (const round of rounds(todo, (n) => n.orderId)) {
+      const moves: Move[] = [];
+      for (const n of round) {
+        const o = orders.get(n.orderId)!;
+        const pid = n.paymentId ?? o.payment_id ?? undefined;
+        results.set(n, 'applied');
+        if (n.outcome === 'succeeded') {
+          if (o.status === 'PENDING_PAYMENT') {
+            payments.inc({ outcome: 'succeeded' });
+            moves.push({ id: o.id, from: 'PENDING_PAYMENT', to: 'PAID', paymentId: pid, nextInSeconds: CONFIRM_RETRY_S });
+          } else if (o.status === 'CANCELLED') {
+            // The money arrived after we gave up and released the stock. Never resurrect; refund.
+            payments.inc({ outcome: 'late_success' });
+            if (pid) await requestRefund(c, o.id, pid);
+            moves.push({ id: o.id, from: 'CANCELLED', to: 'REFUND_PENDING', reason: 'late_payment', paymentId: pid });
+          } else if (pid && o.payment_id && pid !== o.payment_id) {
+            payments.inc({ outcome: 'double_charge' });
+            log.error('second capture for one order, refunding it', { order_id: o.id, code: 'DOUBLE_CHARGE', payment_id: pid, correlation_id: o.correlation_id });
+            await requestRefund(c, o.id, pid);
+          } else results.set(n, 'ignored');
+        } else if (o.status !== 'PENDING_PAYMENT' || (n.paymentId && o.payment_id && n.paymentId !== o.payment_id)) {
+          results.set(n, 'ignored'); // a failure of an older attempt must not kill the current one
+        } else if (n.retriable && o.attempt < MAX_ATTEMPTS && o.deadline_at.getTime() > Date.now()) {
+          payments.inc({ outcome: 'retry' });
+          await c.query('UPDATE orders SET attempt = attempt + 1, payment_id = NULL, updated_at = now(), next_action_at = now() + make_interval(secs => $2) WHERE id = $1', [o.id, 0.25 * 2 ** o.attempt]);
+          log.warn('payment attempt failed, retrying', { order_id: o.id, attempt: o.attempt, code: 'PAYMENT_RETRY', detail: n.code, correlation_id: o.correlation_id });
+          orders.set(o.id, { ...o, attempt: o.attempt + 1, payment_id: null });
+        } else {
+          payments.inc({ outcome: 'failed' });
+          moves.push({ id: o.id, from: 'PENDING_PAYMENT', to: 'CANCELLED', reason: 'payment_failed' });
+        }
       }
-      if (o.status === 'CANCELLED') {
-        // The money arrived after we gave up and released the stock. Never resurrect; refund.
-        payments.inc({ outcome: 'late_success' });
-        if (pid) await requestRefund(c, o.id, pid);
-        await transition(c, o.id, ['CANCELLED'], 'REFUND_PENDING', { reason: 'late_payment', paymentId: pid });
-        return 'applied';
-      }
-      if (pid && o.payment_id && pid !== o.payment_id) {
-        payments.inc({ outcome: 'double_charge' });
-        log.error('second capture for one order, refunding it', { order_id: o.id, code: 'DOUBLE_CHARGE', payment_id: pid });
-        await requestRefund(c, o.id, pid);
-        return 'applied';
-      }
-      return 'ignored';
+      for (const [id, o] of await transition(c, moves)) orders.set(id, o);
     }
-
-    // A failure of an older attempt must not kill the current one.
-    if (o.status !== 'PENDING_PAYMENT' || (n.paymentId && o.payment_id && n.paymentId !== o.payment_id)) return 'ignored';
-    if (n.retriable && o.attempt < MAX_ATTEMPTS && o.deadline_at.getTime() > Date.now()) {
-      payments.inc({ outcome: 'retry' });
-      await c.query('UPDATE orders SET attempt = attempt + 1, payment_id = NULL, updated_at = now(), next_action_at = now() + make_interval(secs => $2) WHERE id = $1', [o.id, 0.25 * 2 ** o.attempt]);
-      log.warn('payment attempt failed, retrying', { order_id: o.id, attempt: o.attempt, code: 'PAYMENT_RETRY', detail: n.code });
-      return 'applied';
-    }
-    payments.inc({ outcome: 'failed' });
-    await transition(c, o.id, ['PENDING_PAYMENT'], 'CANCELLED', { reason: 'payment_failed' });
-    return 'applied';
+    return ns.map((n) => results.get(n)!);
   });
 }
+const paymentBatch = new KeyedBatcher<PaymentNotice, Applied>((_k, ns) => applyPayments(ns), { maxBatch: 200 });
+export const applyPayment = (n: PaymentNotice): Promise<Applied> => paymentBatch.submit('payment', { ...n, orderId: n.orderId.toLowerCase() }, true);
 
 /** Inventory's answers. Each is a guarded transition, so redelivery changes nothing. */
 export async function onInventoryEvents(events: EventEnvelope[]): Promise<void> {
   await tx(async (c) => {
-    // Lock in a fixed order so two consumers cannot deadlock on overlapping batches.
-    for (const e of [...events].sort((a, b) => (a.data.reservation_id < b.data.reservation_id ? -1 : 1))) {
-      if (e.type === 'ReservationConfirmed') await transition(c, e.data.order_id, ['PAID'], 'CONFIRMED');
-      else if (e.type === 'ReservationConfirmRejected') {
-        const o = await transition(c, e.data.order_id, ['PAID'], 'REFUND_PENDING', { reason: 'reservation_lost' });
-        if (o?.payment_id) await requestRefund(c, o.id, o.payment_id);
-      } else if (e.type === 'ReservationExpired' || e.type === 'ReservationReleased') {
-        const o = (await c.query('SELECT id FROM orders WHERE reservation_id = $1', [e.data.reservation_id])).rows[0];
-        if (o) await transition(c, o.id, ['PENDING_PAYMENT'], 'CANCELLED', { reason: 'reservation_expired' });
-      }
+    // Everything is keyed and locked by order id, the same order applyPayments uses.
+    const { rows } = await c.query('SELECT id, reservation_id FROM orders WHERE reservation_id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [events.map((e) => e.data.reservation_id)]);
+    const orderOf = new Map<string, string>(rows.map((r) => [r.reservation_id, r.id]));
+    const mine = events.flatMap((e) => (orderOf.has(e.data.reservation_id) ? [{ e, id: orderOf.get(e.data.reservation_id)! }] : []));
+    for (const round of rounds(mine, (x) => x.id)) {
+      const moved = await transition(c, round.map(({ e, id }): Move =>
+        e.type === 'ReservationConfirmed' ? { id, from: 'PAID', to: 'CONFIRMED' }
+          : e.type === 'ReservationConfirmRejected' ? { id, from: 'PAID', to: 'REFUND_PENDING', reason: 'reservation_lost' }
+            : { id, from: 'PENDING_PAYMENT', to: 'CANCELLED', reason: 'reservation_expired' }));
+      for (const o of moved.values()) if (o.status === 'REFUND_PENDING' && o.payment_id) await requestRefund(c, o.id, o.payment_id);
     }
   });
 }
@@ -230,7 +321,7 @@ async function step(provider: Upstream, o: Order): Promise<void> {
     log.warn('payment provider call failed', { err, code: 'PAYMENT_PROVIDER_ERROR', order_id: o.id });
     // Past the deadline we still cancel: if the charge did go through, its webhook triggers a refund.
     if (!expired) {
-      await pool.query('UPDATE orders SET next_action_at = now() + make_interval(secs => $2) WHERE id = $1 AND status = $3', [o.id, 1 + Math.random(), 'PENDING_PAYMENT']);
+      await relaxedPool.query('UPDATE orders SET next_action_at = now() + make_interval(secs => $2) WHERE id = $1 AND status = $3', [o.id, 1 + Math.random(), 'PENDING_PAYMENT']);
       return;
     }
   }
@@ -241,15 +332,22 @@ async function step(provider: Upstream, o: Order): Promise<void> {
   }
   if (expired) {
     payments.inc({ outcome: 'timeout' });
-    await tx((c) => transition(c, o.id, ['PENDING_PAYMENT'], 'CANCELLED', { reason: 'payment_timeout' }));
+    await tx((c) => transition(c, [{ id: o.id, from: 'PENDING_PAYMENT', to: 'CANCELLED', reason: 'payment_timeout' }]));
     return;
   }
-  await pool.query(
-    `UPDATE orders SET payment_id = coalesce($2, payment_id), next_action_at = least(now() + make_interval(secs => $3), greatest(deadline_at, now() + interval '100 ms'))
-     WHERE id = $1 AND status = 'PENDING_PAYMENT' AND attempt = $4`,
-    [o.id, p?.id ?? null, RECONCILE_AFTER_S, o.attempt],
-  );
+  await charged.submit('charged', { id: o.id, attempt: o.attempt, paymentId: p?.id }, true);
 }
+
+/** Records charges that are now waiting for a webhook. Relaxed: if lost, the step reruns with the same charge key. */
+const charged = new KeyedBatcher<{ id: string; attempt: number; paymentId?: string }, null>(async (_k, ops) => {
+  await relaxedPool.query(
+    `UPDATE orders o SET payment_id = coalesce(u.pid, o.payment_id), next_action_at = least(now() + make_interval(secs => $4), greatest(o.deadline_at, now() + interval '100 ms'))
+     FROM (SELECT o2.id, t.pid, t.attempt FROM unnest($1::uuid[], $2::int[], $3::text[]) AS t(id, attempt, pid) JOIN orders o2 ON o2.id = t.id ORDER BY o2.id FOR UPDATE OF o2) u
+     WHERE o.id = u.id AND o.status = 'PENDING_PAYMENT' AND o.attempt = u.attempt`,
+    [ops.map((o) => o.id), ops.map((o) => o.attempt), ops.map((o) => o.paymentId ?? null), RECONCILE_AFTER_S],
+  );
+  return ops.map(() => null);
+}, { maxBatch: 200 });
 
 async function refundStep(provider: Upstream, r: { payment_id: string; order_id: string; attempts: number }): Promise<void> {
   const res = await provider.request('POST', '/internal/refunds', { headers: { 'idempotency-key': `refund:${r.payment_id}` }, body: { payment_id: r.payment_id } });
@@ -257,7 +355,7 @@ async function refundStep(provider: Upstream, r: { payment_id: string; order_id:
   const ok = res.status < 300;
   await tx(async (c) => {
     await c.query('UPDATE refunds SET status = $2, next_action_at = NULL WHERE payment_id = $1', [r.payment_id, ok ? 'DONE' : 'FAILED']);
-    if (ok) await transition(c, r.order_id, ['REFUND_PENDING'], 'REFUNDED');
+    if (ok) await transition(c, [{ id: r.order_id, from: 'REFUND_PENDING', to: 'REFUNDED' }]);
     else log.error('refund rejected, needs a human', { order_id: r.order_id, code: 'REFUND_REJECTED', status: res.status });
   });
 }
@@ -286,7 +384,7 @@ export function startSagaWorker(provider: Upstream): () => void {
   };
   const due = (table: string, pk: string) => async () =>
     (
-      await pool.query(
+      await relaxedPool.query(
         `UPDATE ${table} SET next_action_at = now() + interval '${LEASE_S} seconds' WHERE ${pk} IN (
            SELECT ${pk} FROM ${table} WHERE next_action_at <= now() ORDER BY next_action_at LIMIT 200 FOR UPDATE SKIP LOCKED) RETURNING *`,
       )

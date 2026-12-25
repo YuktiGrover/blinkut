@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Consumer } from 'kafkajs';
 import { sleep } from '../shared/context.ts';
-import { migrate, pool, tx } from '../shared/db.ts';
+import { migrate, pool, relaxedPool, tx } from '../shared/db.ts';
 import { AppError } from '../shared/errors.ts';
 import { TOPICS, type EventEnvelope } from '../shared/events.ts';
 import { createApp, onShutdown, start } from '../shared/http.ts';
@@ -166,14 +166,14 @@ async function project(events: EventEnvelope[]): Promise<void> {
            total = excluded.total, version = excluded.version, changed_at = excluded.changed_at WHERE sp.version < excluded.version`,
         ['store_id', 'product_id', 'product_name', 'price_paise', 'available', 'total', 'version'].map((k) => stock.map((e) => e.data[k])).concat([stock.map((e) => e.occurred_at)]),
       );
-    });
+    }, relaxedPool); // derived data: anything lost in a crash can be replayed
   // Write-through after commit. If this fails the entry's TTL bounds how long it can be behind.
   await Promise.all(stores.map((s) => fill(s.store_id).catch((err) => log.warn('cache refresh failed', { err, store_id: s.store_id }))));
   for (const e of stock) staleness.observe(Math.max(0, Date.now() - Date.parse(e.occurred_at)) / 1000);
 
   if (sales.length)
     // Adding is not naturally idempotent, so the dedupe row and the increment share a statement.
-    await pool.query(
+    await relaxedPool.query(
       `WITH new AS (INSERT INTO processed_events (event_id) SELECT DISTINCT unnest($1::uuid[]) ON CONFLICT DO NOTHING RETURNING event_id),
          ev AS (SELECT DISTINCT ON (id) * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::int[], $5::timestamptz[]) AS t(id, s, p, q, at))
        INSERT INTO sales_minutes AS m SELECT s, p, date_trunc('minute', at), sum(q) FROM ev JOIN new ON new.event_id = ev.id GROUP BY 1, 2, 3 ORDER BY 1, 2, 3

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Producer } from 'kafkajs';
 import { correlationId, sleep } from './context.ts';
-import { pool, type Db } from './db.ts';
+import { relaxedPool, type Db } from './db.ts';
 import { SERVICE } from './env.ts';
 import { assertEvent, type EventEnvelope, type Topic } from './events.ts';
 import { log } from './log.ts';
@@ -69,7 +69,8 @@ export function startRelay(producer: Producer): () => void {
     while (running) {
       let c: Db | undefined;
       try {
-        c = await pool.connect();
+        // Relaxed commits: losing a "published" mark in a crash only means publishing that row again.
+        c = await relaxedPool.connect();
         const got = await c.query('SELECT pg_try_advisory_lock(777) AS ok');
         if (!got.rows[0].ok) {
           c.release();

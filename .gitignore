@@ -3,3 +3,5 @@ node_modules
 *.log
 .DS_Store
 load/results/*.tmp
+load/results/users.json
+load/results/*.json

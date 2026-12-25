@@ -1,4 +1,4 @@
-import { pool } from '../shared/db.ts';
+import { pool, relaxedPool } from '../shared/db.ts';
 import type { LogRecord } from '../shared/log.ts';
 
 export const DDL = `
@@ -17,7 +17,7 @@ export async function ingest(logs: LogRecord[]): Promise<void> {
   const rows = logs.map(({ ts, level, service, instance, correlation_id, order_id, code, msg, ...fields }) => ({
     ts, level, service, instance, correlation_id, order_id, code, msg, fields,
   }));
-  await pool.query(
+  await relaxedPool.query(
     `INSERT INTO logs (ts, level, service, instance, correlation_id, order_id, code, msg, fields)
      SELECT ts, level, service, instance, correlation_id, order_id, code, msg, fields
      FROM jsonb_to_recordset($1::jsonb) AS t(ts timestamptz, level text, service text, instance text, correlation_id text, order_id text, code text, msg text, fields jsonb)`,

@@ -5,22 +5,30 @@ import { gauge } from './metrics.ts';
 
 pg.types.setTypeParser(20, Number); // int8: every counter here fits in 2^53
 
-export const pool = new pg.Pool({
+const base: pg.PoolConfig = {
   connectionString: str('DATABASE_URL', 'postgres://blinkut:blinkut@localhost:5432/dev'),
   max: int('DB_POOL', 20),
   connectionTimeoutMillis: 5000,
   idleTimeoutMillis: 30_000,
   statement_timeout: 15_000,
-});
-pool.on('error', (err) => log.warn('idle db connection lost', { err }));
+};
+export const pool = new pg.Pool(base);
+
+/**
+ * Commits here do not wait for the disk (synchronous_commit = off). A crash can lose the last few
+ * hundred milliseconds of them, never corrupt anything. Use it only for writes that are safe to
+ * lose: a lease that would be taken again, a mark that would be set again, or derived data.
+ */
+export const relaxedPool = new pg.Pool({ ...base, options: '-c synchronous_commit=off' });
+for (const p of [pool, relaxedPool]) p.on('error', (err) => log.warn('idle db connection lost', { err }));
 
 const waiting = gauge('db_pool_waiting', 'Callers queued for a connection');
-setInterval(() => waiting.set(pool.waitingCount), 1000).unref();
+setInterval(() => waiting.set(pool.waitingCount + relaxedPool.waitingCount), 1000).unref();
 
 export type Db = pg.PoolClient;
 
-export async function tx<T>(fn: (c: Db) => Promise<T>): Promise<T> {
-  const c = await pool.connect();
+export async function tx<T>(fn: (c: Db) => Promise<T>, from: pg.Pool = pool): Promise<T> {
+  const c = await from.connect();
   let broken: Error | undefined;
   try {
     await c.query('BEGIN');

@@ -161,7 +161,7 @@ export function rank(findings: Finding[], logs: LogGroup[]): Hypothesis[] {
     mk('The broker or outbox relay stalled, so orders confirmed late', 'Check Redpanda health. Events are safe in the outbox and will drain on their own.',
       [3, f('outbox_age')], [2, f('event_delay')], [2, l(/KAFKA_CLIENT|OUTBOX_RELAY_FAILED/)]),
     mk('A traffic spike hit the admission limits; refusals were deliberate', 'Expected on a flash drop. Raise WAITING_ROOM_RATE only if inventory has headroom.',
-      [2, f('traffic', /gateway/)], [2, f('shed', /waiting_room|event_loop|user_limit/)]),
+      [2, f('traffic', /gateway/)], [2, f('shed', /waiting_room|event_loop|user_limit|backpressure/)]),
     mk('Card declines or payment failures rose', 'Compare decline codes with the provider; one failing issuer or method is typical.',
       [2, f('payments_bad', /^(failed|retry)$/)], [1, f('cancelled', /payment_failed/)]),
     mk('Malformed events were dead-lettered', 'Run "npm run dlq -- list", fix the producer or consumer, then replay.',

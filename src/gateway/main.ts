@@ -12,12 +12,13 @@ import { counter, gauge } from '../shared/metrics.ts';
 import { createRedis } from '../shared/redis.ts';
 import { Upstream, type UpstreamResponse } from '../shared/upstream.ts';
 import { Admission } from './admission.ts';
+import { AdaptiveLimiter } from './limiter.ts';
 
 const JWT_SECRET = str('JWT_SECRET', 'dev-jwt-secret');
 const SOLD_OUT_MS = 250;
 
 // Separate pools per downstream: a stuck inventory cannot use up the capacity checkout needs.
-const inventory = new Upstream('inventory', str('INVENTORY_URL', 'http://localhost:8082'), { timeoutMs: 5000, maxInflight: int('MAX_INFLIGHT_RESERVE', 1500), connections: 256 });
+const inventory = new Upstream('inventory', str('INVENTORY_URL', 'http://localhost:8082'), { timeoutMs: 5000, maxInflight: 2000, connections: 256 });
 const orders = new Upstream('checkout', str('CHECKOUT_URL', 'http://localhost:8083'), { timeoutMs: 8000, maxInflight: 1500, connections: 256 });
 
 const redis = createRedis({ commandTimeout: 1000 });
@@ -37,6 +38,16 @@ setInterval(() => {
   loop.reset();
 }, 500).unref();
 const MAX_LAG_MS = int('MAX_LOOP_LAG_MS', 250);
+
+const limiter = new AdaptiveLimiter({
+  min: 10, max: int('MAX_INFLIGHT_RESERVE', 1200),
+  targets: { inventory: int('TARGET_RESERVE_MS', 250), checkout: int('TARGET_CHECKOUT_MS', 500) },
+});
+const limitGauge = gauge('reserve_limit', 'Reserves this gateway currently allows in flight');
+setInterval(() => {
+  limiter.adjust();
+  limitGauge.set(limiter.limit);
+}, 250).unref();
 
 const app = createApp();
 const user = (req: FastifyRequest) => requireUser(JWT_SECRET, req.headers.authorization);
@@ -87,12 +98,24 @@ app.post<{ Body: { store_id: string; product_id: string; qty?: number; fallback?
       shed.inc({ reason: 'waiting_room' });
       throw overloaded('WAITING_ROOM', 'you are in line for this product; retry after the given delay to keep your place', v.waitMs / 1000, { position: v.position, estimated_wait_ms: v.waitMs });
     }
+    if (!limiter.tryAcquire()) {
+      shed.inc({ reason: 'backpressure' });
+      // Jitter, so that everyone turned away now does not come back in the same second.
+      throw overloaded('OVERLOADED', 'we are very busy, retry shortly', 1 + Math.random() * 3);
+    }
     const idem = req.headers['idempotency-key'];
-    const r = await inventory.request('POST', '/internal/reserve', {
-      body: req.body,
-      affinity: key,
-      headers: { 'x-user-id': uid, ...(typeof idem === 'string' && { 'idempotency-key': idem }) },
-    });
+    const started = performance.now();
+    let r: UpstreamResponse;
+    try {
+      r = await inventory.request('POST', '/internal/reserve', {
+        body: req.body,
+        affinity: key,
+        headers: { 'x-user-id': uid, ...(typeof idem === 'string' && { 'idempotency-key': idem }) },
+      });
+    } finally {
+      limiter.release();
+      limiter.observe('inventory', performance.now() - started);
+    }
     if (r.status === 409 && !fallback && r.json().error?.available === 0) soldOut.set(key, Date.now() + SOLD_OUT_MS);
     return pass(reply, r);
   },
@@ -107,7 +130,9 @@ app.get<{ Params: { storeId: string; productId: string } }>('/api/waiting-room/:
 app.post('/api/checkout', async (req, reply) => {
   const uid = user(req);
   const key = req.headers['idempotency-key'];
+  const started = performance.now();
   const r = await orders.request('POST', '/internal/checkout', { body: req.body, headers: { 'x-user-id': uid, ...(typeof key === 'string' && { 'idempotency-key': key }) } });
+  limiter.observe('checkout', performance.now() - started);
   if (r.status >= 500) log.warn('checkout failed', { status: r.status, code: r.json().error?.code });
   else log.info('checkout answered', { status: r.status, order_id: r.json().id });
   return pass(reply, r);

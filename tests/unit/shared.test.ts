@@ -6,7 +6,8 @@ import { signWebhook, verifyWebhook } from '../../src/shared/signature.ts';
 import { assertEvent, eventTypes } from '../../src/shared/events.ts';
 import { Breaker } from '../../src/shared/upstream.ts';
 import { parsePaymentEvent } from '../../src/checkout/webhook.ts';
-import { KeyedBatcher, QueueFull } from '../../src/inventory/batcher.ts';
+import { KeyedBatcher, QueueFull } from '../../src/shared/batcher.ts';
+import { AdaptiveLimiter } from '../../src/gateway/limiter.ts';
 import { sleep, uuidv7 } from '../../src/shared/context.ts';
 
 test('webhook signature matches the documented formula and rejects tampering', () => {
@@ -93,4 +94,20 @@ test('batcher: a failed transaction rejects its batch only; a full queue sheds b
 test('uuidv7 is a valid, time-ordered id', () => {
   assert.match(uuidv7(), /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.ok(uuidv7(1000) < uuidv7(2000));
+});
+
+test('adaptive limiter: backs off on a slow dependency, ignores blips, and recovers', () => {
+  const l = new AdaptiveLimiter({ min: 10, max: 1000, targets: { checkout: 500 } });
+  const tick = (ms: number, n = 20) => {
+    for (let i = 0; i < n; i++) l.observe('checkout', ms);
+    l.adjust();
+  };
+  tick(5000, 3);
+  assert.equal(l.limit, 1000, 'three samples are not a trend');
+  for (let i = 0; i < 20; i++) tick(900);
+  assert.equal(l.limit, 10);
+  for (let i = 0; i < 10; i++) assert.ok(l.tryAcquire());
+  assert.equal(l.tryAcquire(), false);
+  for (let i = 0; i < 60; i++) tick(50);
+  assert.equal(l.limit, 1000);
 });

@@ -1,5 +1,5 @@
 import { uuidv7 } from '../shared/context.ts';
-import { tx, type Db } from '../shared/db.ts';
+import { relaxedPool, tx, type Db } from '../shared/db.ts';
 import { AppError } from '../shared/errors.ts';
 import { TOPICS } from '../shared/events.ts';
 import { enqueue, type NewEvent } from '../shared/outbox.ts';
@@ -174,18 +174,32 @@ export async function applyBatch(store: string, product: string, ops: Op[], ttlS
   });
 }
 
-/** Extends an open reservation while payment is pending. Row-atomic, so it cannot revive an expired one. */
-export async function hold(c: Db, id: string, userId: string, holdSeconds: number): Promise<Reservation> {
-  const { rows } = await c.query(
-    `UPDATE reservations SET status = 'HELD', expires_at = greatest(expires_at, now() + make_interval(secs => $3)), updated_at = now()
-     WHERE id = $1 AND user_id = $2 AND status IN ('ACTIVE','HELD') AND expires_at > now() RETURNING *`,
-    [id, userId, holdSeconds],
-  );
-  if (rows[0]) return rows[0];
-  const r = (await c.query('SELECT status FROM reservations WHERE id = $1 AND user_id = $2', [id, userId])).rows[0];
-  if (!r) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'no such reservation');
-  if (r.status === 'CONFIRMED') throw new AppError(409, 'RESERVATION_USED', 'this reservation is already part of an order');
-  throw new AppError(410, 'RESERVATION_EXPIRED', 'the reservation has expired or was released');
+export interface HoldOp {
+  id: string;
+  userId: string;
+}
+/**
+ * Extends open reservations while payment is pending. The status and expiry checks run under the row
+ * lock, so a hold cannot revive an expired reservation. Commits are relaxed: losing a hold in a crash
+ * leaves the shorter original TTL, and the worst outcome is a refund, never an oversell.
+ */
+export async function holdBatch(ops: HoldOp[], holdSeconds: number): Promise<(Reservation | Error)[]> {
+  return tx(async (c) => {
+    const ids = [...new Set(ops.map((o) => o.id))];
+    // Locked in id order, like settlements, so the two cannot deadlock.
+    const { rows } = await c.query(`SELECT *, status IN ('ACTIVE','HELD') AND expires_at > now() AS usable FROM reservations WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`, [ids]);
+    const byId = new Map<string, Reservation & { usable: boolean }>(rows.map((r) => [r.id, r]));
+    const out = ops.map((o) => {
+      const r = byId.get(o.id);
+      if (!r || r.user_id !== o.userId) return new AppError(404, 'RESERVATION_NOT_FOUND', 'no such reservation');
+      if (r.usable) return r;
+      if (r.status === 'CONFIRMED') return new AppError(409, 'RESERVATION_USED', 'this reservation is already part of an order');
+      return new AppError(410, 'RESERVATION_EXPIRED', 'the reservation has expired or was released');
+    });
+    const good = [...new Set(out.flatMap((r) => (r instanceof Error ? [] : [r.id])))];
+    if (good.length) await c.query(`UPDATE reservations SET status = 'HELD', expires_at = greatest(expires_at, now() + make_interval(secs => $2)), updated_at = now() WHERE id = ANY($1::uuid[])`, [good, holdSeconds]);
+    return out;
+  }, relaxedPool);
 }
 
 /** Sets stock to a known value and voids open reservations. Used by the eval hook and restocking demos. */

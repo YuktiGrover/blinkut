@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { correlationId } from './context.ts';
 import { INSTANCE, SERVICE, str } from './env.ts';
 
@@ -15,6 +16,8 @@ export interface LogRecord {
 const OPS_URL = str('OPS_URL', '');
 const INTERNAL_TOKEN = str('INTERNAL_TOKEN', 'dev-internal-token');
 const MAX_BUFFER = 5000;
+const BUSY = 100; // per half-second flush
+const sampled = (id?: string) => id !== undefined && createHash('md5').update(id).digest()[0]! < 26;
 let buffer: LogRecord[] = [];
 let dropped = 0;
 
@@ -38,6 +41,9 @@ function emit(level: Level, msg: string, fields: Record<string, unknown> = {}): 
   process.stdout.write(JSON.stringify(rec) + '\n');
   if (!OPS_URL) return;
   // Shipping logs must never hurt the request path: bounded buffer, drop when full.
+  // Under heavy load, info lines are kept for one request in ten, chosen by correlation id so that the
+  // sampled requests still have complete traces in every service. Warnings and errors are always kept.
+  if (level === 'info' && buffer.length > BUSY && !sampled(rec.correlation_id)) return;
   if (buffer.length < MAX_BUFFER) buffer.push(rec);
   else dropped++;
 }

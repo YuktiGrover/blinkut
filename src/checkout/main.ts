@@ -31,7 +31,7 @@ const uuid = { type: 'string', format: 'uuid' } as const;
 
 app.post<{ Body: { reservation_id: string; payment_method?: string } }>(
   '/internal/checkout',
-  { schema: { body: { type: 'object', required: ['reservation_id'], properties: { reservation_id: uuid, payment_method: { type: 'string', maxLength: 64 } } } } },
+  { schema: { body: { type: 'object', required: ['reservation_id'], properties: { reservation_id: uuid, payment_method: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$' } } } } },
   async (req, reply) => {
     const key = req.headers['idempotency-key'];
     if (typeof key !== 'string' || !key || key.length > 200) throw new AppError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'send an Idempotency-Key header (1 to 200 characters)');
