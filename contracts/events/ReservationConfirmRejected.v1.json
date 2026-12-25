@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://blinkut.dev/events/ReservationConfirmRejected.v1.json",
+  "title": "ReservationConfirmRejected",
+  "description": "A paid order's reservation no longer exists. Checkout must refund. Topic: inventory.reservations.v1. Partition key: store_id:product_id.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "type",
+    "version",
+    "occurred_at",
+    "correlation_id",
+    "producer",
+    "key",
+    "data"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique per event. Consumers dedupe on it."
+    },
+    "type": {
+      "const": "ReservationConfirmRejected"
+    },
+    "version": {
+      "const": 1
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "correlation_id": {
+      "type": "string",
+      "description": "Id of the request that caused the event."
+    },
+    "producer": {
+      "type": "string"
+    },
+    "key": {
+      "type": "string",
+      "description": "Partition key: store_id:product_id."
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "store_id",
+        "product_id",
+        "reservation_id",
+        "order_id",
+        "reason"
+      ],
+      "properties": {
+        "store_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "product_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reservation_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

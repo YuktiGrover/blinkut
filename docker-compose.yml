@@ -1,0 +1,145 @@
+name: blinkut
+
+x-app: &app
+  build: .
+  image: blinkut:latest
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 12s
+  healthcheck:
+    test: [CMD, wget, -qO-, "http://127.0.0.1:8080/readyz"]
+    interval: 5s
+    timeout: 3s
+    retries: 30
+    start_interval: 1s
+    start_period: 60s
+  depends_on: &infra
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    redpanda: { condition: service_healthy }
+
+x-env: &env
+  PORT: 8080
+  KAFKA_BROKERS: redpanda:9092
+  REDIS_URL: redis://redis:6379
+  OPS_URL: http://ops:8080
+  CATALOG_URL: http://catalog:8080
+  INVENTORY_URL: http://inventory:8080
+  CHECKOUT_URL: http://checkout:8080
+  PROVIDER_URL: http://provider:8080
+  PROMETHEUS_URL: http://prometheus:9090
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+  WEBHOOK_SECRET: ${WEBHOOK_SECRET:-whsec_aiopen_r2_test}
+  CHAOS_ENABLED: ${CHAOS_ENABLED:-true}
+
+services:
+  edge:
+    image: nginx:1.27.4-alpine
+    restart: unless-stopped
+    ports: ["${PORT:-8080}:80"]
+    volumes: ["./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ulimits: { nofile: 65535 }
+    sysctls: { net.core.somaxconn: 16384 }
+    depends_on:
+      gateway: { condition: service_healthy }
+      catalog: { condition: service_healthy }
+      ops: { condition: service_healthy }
+    healthcheck: { test: [CMD, wget, -qO-, "http://127.0.0.1/healthz"], interval: 5s, retries: 10 }
+
+  gateway:
+    <<: *app
+    deploy: { replicas: 3 }
+    environment:
+      <<: *env
+      SERVICE: gateway
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+      EVAL_HOOKS: ${EVAL_HOOKS:-true}
+      USER_RATE: ${USER_RATE:-20}
+      USER_BURST: ${USER_BURST:-100}
+      WAITING_ROOM_RATE: ${WAITING_ROOM_RATE:-1500}
+      WAITING_ROOM_BURST: ${WAITING_ROOM_BURST:-3000}
+
+  catalog:
+    <<: *app
+    deploy: { replicas: 2 }
+    environment: { <<: *env, SERVICE: catalog, DB_POOL: 10, DATABASE_URL: "postgres://blinkut:${POSTGRES_PASSWORD:-blinkut}@postgres:5432/catalog" }
+
+  inventory:
+    <<: *app
+    deploy: { replicas: 2 }
+    environment:
+      <<: *env
+      SERVICE: inventory
+      DB_POOL: 25
+      DATABASE_URL: "postgres://blinkut:${POSTGRES_PASSWORD:-blinkut}@postgres:5432/inventory"
+      RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-120}
+      HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-180}
+
+  checkout:
+    <<: *app
+    deploy: { replicas: 2 }
+    environment:
+      <<: *env
+      SERVICE: checkout
+      DB_POOL: 30
+      DATABASE_URL: "postgres://blinkut:${POSTGRES_PASSWORD:-blinkut}@postgres:5432/checkout"
+      PAYMENT_TIMEOUT_SECONDS: ${PAYMENT_TIMEOUT_SECONDS:-30}
+
+  provider:
+    <<: *app
+    environment:
+      <<: *env
+      SERVICE: provider
+      WEBHOOK_URL: http://edge/api/payments/webhook
+      DECLINE_RATE: ${DECLINE_RATE:-0.01}
+      TRANSIENT_FAILURE_RATE: ${TRANSIENT_FAILURE_RATE:-0.05}
+
+  notifier:
+    <<: *app
+    environment: { <<: *env, SERVICE: notifier, DB_POOL: 5, DATABASE_URL: "postgres://blinkut:${POSTGRES_PASSWORD:-blinkut}@postgres:5432/notifier" }
+
+  ops:
+    <<: *app
+    environment:
+      <<: *env
+      SERVICE: ops
+      DB_POOL: 10
+      DATABASE_URL: "postgres://blinkut:${POSTGRES_PASSWORD:-blinkut}@postgres:5432/ops"
+      OPS_TOKEN: ${OPS_TOKEN:-dev-ops-token}
+      OPS_TZ: ${OPS_TZ:-Asia/Kolkata}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment: { POSTGRES_USER: blinkut, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-blinkut}", POSTGRES_DB: postgres }
+    # synchronous_commit stays on: an acknowledged reservation must survive a crash.
+    command: postgres -c max_connections=300 -c shared_buffers=512MB -c max_wal_size=4GB -c checkpoint_timeout=15min -c random_page_cost=1.1 -c wal_compression=on
+    shm_size: 256mb
+    volumes: ["pg:/var/lib/postgresql/data", "./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    healthcheck: { test: [CMD, psql, -U, blinkut, -d, ops, -c, "select 1"], interval: 3s, retries: 30 }
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --maxmemory 512mb --maxmemory-policy volatile-ttl --appendonly yes --appendfsync everysec
+    volumes: ["redis:/data"]
+    healthcheck: { test: [CMD, redis-cli, ping], interval: 3s, retries: 20 }
+
+  redpanda:
+    image: redpandadata/redpanda:v24.3.6
+    restart: unless-stopped
+    command: >
+      redpanda start --mode dev-container --smp 1 --memory 1G --reserve-memory 0M --overprovisioned
+      --kafka-addr PLAINTEXT://0.0.0.0:9092 --advertise-kafka-addr PLAINTEXT://redpanda:9092
+      --set redpanda.group_initial_rebalance_delay=500 --set redpanda.auto_create_topics_enabled=false
+    volumes: ["redpanda:/var/lib/redpanda/data"]
+    healthcheck: { test: [CMD-SHELL, "rpk cluster health | grep -q 'Healthy:.*true'"], interval: 3s, retries: 40 }
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    restart: unless-stopped
+    command: --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=3d
+    volumes: ["./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "prom:/prometheus"]
+
+volumes: { pg: {}, redis: {}, redpanda: {}, prom: {} }

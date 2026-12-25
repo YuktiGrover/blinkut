@@ -1,0 +1,9 @@
+global: { scrape_interval: 5s, scrape_timeout: 4s }
+scrape_configs:
+  - { job_name: gateway, dns_sd_configs: [{ names: [gateway], type: A, port: 8080, refresh_interval: 5s }] }
+  - { job_name: catalog, dns_sd_configs: [{ names: [catalog], type: A, port: 8080, refresh_interval: 5s }] }
+  - { job_name: inventory, dns_sd_configs: [{ names: [inventory], type: A, port: 8080, refresh_interval: 5s }] }
+  - { job_name: checkout, dns_sd_configs: [{ names: [checkout], type: A, port: 8080, refresh_interval: 5s }] }
+  - { job_name: provider, dns_sd_configs: [{ names: [provider], type: A, port: 8080, refresh_interval: 5s }] }
+  - { job_name: notifier, dns_sd_configs: [{ names: [notifier], type: A, port: 8080, refresh_interval: 5s }] }
+  - { job_name: ops, dns_sd_configs: [{ names: [ops], type: A, port: 8080, refresh_interval: 5s }] }
