@@ -27,6 +27,9 @@ test('contract: status codes and shapes the brief fixes', async () => {
   assert.equal((await checkout(d, randomUUID())).status, 404);
   assert.equal((await call('GET', `/internal/audit/all`)).status, 404, 'internal routes stay internal');
   assert.equal((await call('GET', '/ops/api/audit')).status, 401);
+  const home = await call('GET', '/');
+  assert.equal(home.status, 200, 'the home page is public');
+  assert.match(home.body, /Place an order/);
 });
 
 test('zero oversell: 3,000 concurrent reserves for 100 units', async () => {

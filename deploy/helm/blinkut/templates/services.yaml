@@ -71,6 +71,7 @@ spec:
       http:
         paths:
           # Only these prefixes are public; /internal and /metrics are not routed.
+          - { path: /, pathType: Exact, backend: { service: { name: gateway, port: { number: 8080 } } } }
           {{- range $path, $svc := dict "/api/stores" "catalog" "/api/restock-suggestions" "catalog" "/api" "gateway" "/openapi.yaml" "gateway" "/ops" "ops" }}
           - { path: {{ $path }}, pathType: Prefix, backend: { service: { name: {{ $svc }}, port: { number: 8080 } } } }
           {{- end }}

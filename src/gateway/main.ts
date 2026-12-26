@@ -184,4 +184,10 @@ if (bool('EVAL_HOOKS')) {
 const openapi = readFileSync(new URL('../../contracts/openapi.yaml', import.meta.url), 'utf8');
 app.get('/openapi.yaml', async (_req, reply) => reply.type('text/yaml').send(openapi));
 
+// The demos on the page use the eval hooks, so they are left out when those are off.
+const page = readFileSync(new URL('./home.html', import.meta.url), 'utf8');
+const home = bool('EVAL_HOOKS') ? page : page.replace(/<div class="demos"[\s\S]*?<\/section>\n<\/div>\n/, '').replace(/<script>[\s\S]*<\/script>/, '');
+app.get('/', async (_req, reply) =>
+  reply.header('content-security-policy', "default-src 'self' 'unsafe-inline'; img-src data:; frame-ancestors 'none'").type('text/html').send(home));
+
 await start(app);

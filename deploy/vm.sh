@@ -21,5 +21,7 @@ EOF
   echo "wrote .env with fresh secrets"
 fi
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build --wait
+# nginx.conf is a mounted file: after a git pull the running container still has the old one.
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-deps --force-recreate --wait edge
 echo "API:       https://$DOMAIN"
 echo "Dashboard: https://$DOMAIN/ops   (OPS_TOKEN is in .env)"

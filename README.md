@@ -30,7 +30,9 @@ npm run load:smoke      # also load:sustained, load:hammer, load (the full drop)
 npm run incident        # breaks a dependency, then asks the copilot what happened
 ```
 
-Dashboard: <http://localhost:8080/ops#token=dev-ops-token>. API contract: [contracts/openapi.yaml](contracts/openapi.yaml).
+Live: <https://34-100-174-190.sslip.io> (place an order or run a sell-out race from the home page).
+
+Local dashboard: <http://localhost:8080/ops#token=dev-ops-token>. API contract: [contracts/openapi.yaml](contracts/openapi.yaml).
 Event schemas: [contracts/events](contracts/events).
 
 ```sh

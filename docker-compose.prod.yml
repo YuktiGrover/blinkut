@@ -3,6 +3,7 @@
 services:
   caddy:
     image: caddy:2-alpine
+    logging: { driver: json-file, options: { max-size: 20m, max-file: "3" } }
     restart: unless-stopped
     ports: ["80:80", "443:443"]
     command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN} --to edge:80

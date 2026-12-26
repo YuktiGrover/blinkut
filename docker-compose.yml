@@ -1,6 +1,10 @@
 name: blinkut
 
+# Without a cap the container logs would slowly fill the disk.
+x-logging: &logging { driver: json-file, options: { max-size: 20m, max-file: "3" } }
+
 x-app: &app
+  logging: *logging
   build: .
   image: blinkut:latest
   restart: unless-stopped
@@ -35,6 +39,7 @@ x-env: &env
 services:
   edge:
     image: nginx:1.27.4-alpine
+    logging: *logging
     restart: unless-stopped
     ports: ["${PORT:-8080}:80"]
     volumes: ["./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
@@ -111,6 +116,7 @@ services:
 
   postgres:
     image: postgres:16-alpine
+    logging: *logging
     restart: unless-stopped
     environment: { POSTGRES_USER: blinkut, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-blinkut}", POSTGRES_DB: postgres }
     # synchronous_commit stays on: an acknowledged reservation must survive a crash.
@@ -121,6 +127,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    logging: *logging
     restart: unless-stopped
     command: redis-server --maxmemory 512mb --maxmemory-policy volatile-ttl --appendonly yes --appendfsync everysec
     volumes: ["redis:/data"]
@@ -128,6 +135,7 @@ services:
 
   redpanda:
     image: redpandadata/redpanda:v24.3.6
+    logging: *logging
     restart: unless-stopped
     command: >
       redpanda start --mode dev-container --smp 1 --memory 1G --reserve-memory 0M --overprovisioned
@@ -138,6 +146,7 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.1.0
+    logging: *logging
     restart: unless-stopped
     command: --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=3d
     volumes: ["./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "prom:/prometheus"]
